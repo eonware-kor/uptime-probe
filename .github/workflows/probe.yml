@@ -38,34 +38,93 @@ jobs:
           web-landing|https://eonware.io/|200
           web-admin|https://admin.eonware.io/|200
           '
-          failures=""
-          report=""
+          # 판정(v2.1): 대상마다 최대 3회, 실패 사이 10초(마지막 실패 뒤 대기 없음).
+          #   OK = 1회차 성공 · RECOVERED = 2~3회차 성공(DOWN 아님, 경고만) · FAIL = 3회 모두 실패
+          #   CHECK_INCOMPLETE = 점검 예산(230s) 소진으로 3회를 못 채움 — 서비스 장애 판정 아님, 그래도 /fail 로 알린다
+          # 시도마다 UTC 시작~끝 시각과 분류(http_<코드> 또는 transport_dns/connect/timeout/tls/reset)를 남긴다.
+          # 로그에는 대상 이름·판정·분류만 찍는다. URL 은 healthchecks 로 보내는 본문에만 넣는다(공개 로그에 주소 0).
+          # 종료 코드: 0 정상 · 1 서비스 실패 또는 점검 미완료(/fail 전송됨) · 3 healthchecks 전송 실패(알림 경로 불명)
+          BUDGET_S="${PROBE_BUDGET_S:-230}"; GAP_S="${PROBE_GAP_S:-10}"; MAXT="${PROBE_MAX_TIME:-15}"
+          # ping 상한: 시도당 5s, 재시도 2회, 재시도 포함 15s, 바깥 하드 상한 20s. 230(예산) + 20 < 300(job timeout).
+          PING_MAX_TIME="${PING_MAX_TIME:-5}"; PING_RETRY="${PING_RETRY:-2}"; PING_RETRY_MAX_TIME="${PING_RETRY_MAX_TIME:-15}"; PING_HARD_S="${PING_HARD_S:-20}"
+          t0=$(date +%s); deadline=$((t0 + BUDGET_S))
+          run_start=$(date -u +%FT%TZ)
+          report="run_start=$run_start"$'\n'
+          failures=""; incomplete=""; transient=""        # healthchecks 본문용(URL 포함)
+          log_failures=""; log_incomplete=""             # Actions 로그용(URL 없음)
+          echo "run_start=$run_start"
+
+          # stdin 본문을 $1 로 보낸다. curl 오류 문구는 버리고(주소 노출 방지) rc 만 돌려준다.
+          send_ping() {
+            timeout -k 2 "$PING_HARD_S" curl -fsS -m "$PING_MAX_TIME" --retry "$PING_RETRY" --retry-max-time "$PING_RETRY_MAX_TIME" \
+              --data-binary @- "$1" >/dev/null 2>&1
+          }
+          classify() { # $1 curl rc, $2 http code
+            case "$1" in
+              0) echo "http_$2" ;;
+              6) echo transport_dns ;;
+              7) echo transport_connect ;;
+              28) echo transport_timeout ;;
+              35|51|58|60) echo transport_tls ;;
+              52|56) echo transport_reset ;;
+              *) echo "transport_rc$1" ;;
+            esac
+          }
+
           while IFS='|' read -r name url want; do
             name=$(echo "$name" | xargs); [ -z "$name" ] && continue
-            code=000
+            verdict=FAIL; tries=""
             for attempt in 1 2 3; do
-              code=$(curl -s -o /dev/null -m 15 -w '%{http_code}' -H 'Accept: application/json;v=1' "$url" || echo 000)
-              [ "$code" = "$want" ] && break
-              sleep 10
+              now=$(date +%s); left=$((deadline - now))
+              if [ "$left" -le 0 ]; then tries="$tries a$attempt=not_checked_budget"; verdict=CHECK_INCOMPLETE; break; fi
+              m=$MAXT; [ "$left" -lt "$m" ] && m=$left
+              st=$(date -u +%FT%TZ)
+              out=$(curl -s -o /dev/null -m "$m" -w '%{http_code} %{time_total}' -H 'Accept: application/json;v=1' "$url" 2>/dev/null); rc=$?
+              code=${out%% *}; dur=${out##* }; cls=$(classify "$rc" "$code"); en=$(date -u +%FT%TZ)
+              tries="$tries a$attempt=$cls@$st~$en(${dur}s)"
+              if [ "$rc" = 0 ] && [ "$code" = "$want" ]; then
+                if [ "$attempt" = 1 ]; then verdict=OK; else verdict=RECOVERED; fi
+                break
+              fi
+              [ "$attempt" -lt 3 ] && sleep "$GAP_S"
             done
-            line="$name $code (want $want) $url"
+            line="$name $verdict (want $want) $url |$tries"
+            log_line="$name $verdict (want $want) |$tries"
             report="$report$line"$'\n'
-            echo "$line"
-            [ "$code" = "$want" ] || failures="$failures$line"$'\n'
+            echo "$log_line"
+            if [ "$verdict" = FAIL ]; then failures="$failures$line"$'\n'; log_failures="$log_failures$log_line"$'\n'; fi
+            if [ "$verdict" = CHECK_INCOMPLETE ]; then incomplete="$incomplete$line"$'\n'; log_incomplete="$log_incomplete$log_line"$'\n'; fi
+            if [ "$verdict" = RECOVERED ]; then transient="$transient$line"$'\n'; fi
           done <<< "$targets"
+          run_end=$(date -u +%FT%TZ); elapsed=$(( $(date +%s) - t0 ))
+          report="${report}run_end=$run_end elapsed=${elapsed}s"$'\n'
+          echo "run_end=$run_end elapsed=${elapsed}s"
 
           if [ -z "${HC_PING_URL:-}" ]; then
             echo "::warning::HC_PING_URL secret 미설정 — healthchecks.io 로 결과를 보내지 않는다"
-            [ -z "$failures" ] || exit 1
+            [ -z "$failures$incomplete" ] || exit 1
             exit 0
           fi
 
-          if [ -z "$failures" ]; then
-            curl -fsS -m 10 --retry 3 --data-raw "$report" "$HC_PING_URL" >/dev/null
-            echo "OK — success ping sent"
-          else
-            printf 'FAILED:\n%s\nALL:\n%s' "$failures" "$report" | curl -fsS -m 10 --retry 3 --data-binary @- "$HC_PING_URL/fail" >/dev/null
-            echo "::error::endpoint check failed"
-            printf '%s' "$failures"
+          if [ -z "$failures$incomplete" ]; then
+            [ -n "$transient" ] && echo "::warning::transient recovered (DOWN 아님)"
+            if printf '%s' "$report" | send_ping "$HC_PING_URL"; then
+              echo "OK — success ping sent"
+              exit 0
+            fi
+            echo "::error::HC success ping 전송 실패 — 점검 결과는 정상, 알림 경로 불명"
+            exit 3
+          fi
+
+          # /fail 본문: 서비스 장애와 점검 미완료를 다른 절로 둔다(미완료만 있으면 서비스 장애 절은 비어 있다).
+          head="SERVICE_FAILED"; [ -z "$failures" ] && head="PROBE_INCOMPLETE_ONLY"
+          payload=$(printf '%s\nSERVICE_FAILED (서비스 응답이 기대와 다름):\n%s\nCHECK_INCOMPLETE (점검 예산 소진으로 확인 못함 — 서비스 장애 판정 아님):\n%s\nALL:\n%s' \
+            "$head" "${failures:-(none)}" "${incomplete:-(none)}" "$report")
+          if printf '%s' "$payload" | send_ping "$HC_PING_URL/fail"; then
+            echo "::error::$head"
+            printf '%s' "$log_failures$log_incomplete"
             exit 1
           fi
+          echo "::error::HC fail ping 전송 실패 — $head 를 알리지 못함"
+          printf '%s' "$log_failures$log_incomplete"
+          exit 3
